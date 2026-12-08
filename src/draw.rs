@@ -1,0 +1,222 @@
+//! 自绘：把状态渲染到一张**带 per-pixel alpha** 的 tiny-skia 位图。
+//!
+//! 这里直接复用 windui 的软渲染栈（`PixmapTarget` + `SkiaCanvas` + DirectWrite），
+//! 只是为了拿到一张真正的透明位图交给 `UpdateLayeredWindow`——走控件的
+//! `canvas` 画出来的像素最终会被 GDI 呈现到不透明窗口上。
+//!
+//! 所有坐标都是**物理像素**：`make_canvas(engine, 1.0)` 关掉 DPI 缩放，
+//! 由调用方按 `scale` 自己换算，保证高 DPI 下文字按物理字号排版。
+
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+use tiny_skia::Pixmap;
+use windui::geometry::{Color, Rect};
+use windui::render::{Canvas, Paint, PixmapTarget, RenderTarget};
+use windui::spec::Align;
+use windui::text::{DWriteEngine, TextStyle};
+
+use crate::model::{format_time, Group};
+
+/// 渲染一帧，返回透明位图（预乘 alpha）。
+pub fn render(
+    groups: &[Group],
+    logical: f32,
+    px: u32,
+    scale: f32,
+    engine: &mut DWriteEngine,
+) -> Pixmap {
+    let mut pm = Pixmap::new(px, px).expect("申请透明位图失败");
+    // 分层窗口按像素 alpha 做命中判定：alpha=0 的像素会把点击漏给下层窗口。
+    // 铺一层 alpha=1（0.4% 黑，肉眼不可见）的底，整窗都能接收单击/右键/拖动。
+    pm.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 1));
+    if groups.is_empty() || px < 3 {
+        return pm;
+    }
+    {
+        let mut target = PixmapTarget { pixmap: &mut pm };
+        let mut canvas = target.make_canvas(engine, 1.0);
+        paint_all(&mut *canvas, groups, logical, px as f32, scale);
+    }
+    pm
+}
+
+fn paint_all(canvas: &mut dyn Canvas, groups: &[Group], logical: f32, size: f32, scale: f32) {
+    let cx = size / 2.0;
+    let cy = size / 2.0;
+
+    // —— 圆环布局 ——
+    // 默认 55px 窗口尺寸下：外圈半径约占 45%，环宽约 5.5%，环间距约 2.2%。
+    // 组数多到装不下时，环宽与间距一起等比压缩，保证所有圆都落在可用带内。
+    let margin = size * 0.045;
+    let outer_r = size / 2.0 - margin;
+    let n = groups.len() as f32;
+    let mut ring_w = (size * 0.055).max(1.5);
+    let mut gap = (size * 0.022).max(1.0);
+    // 中间留给文字的最小半径
+    let text_r = (logical * 0.19).max(6.0) * scale;
+    let need = n * ring_w + (n - 1.0) * gap;
+    let avail = (outer_r - text_r).max(ring_w);
+    if need > avail {
+        let k = avail / need;
+        ring_w *= k;
+        gap *= k;
+    }
+
+    for (i, g) in groups.iter().enumerate() {
+        let ro = outer_r - i as f32 * (ring_w + gap);
+        let ri = (ro - ring_w).max(1.0);
+        let color = g.phase_color();
+        // 暂停时整圈淡一点，状态一眼可辨。
+        let alpha = if g.running { 1.0 } else { 0.55 };
+
+        // 只画进度弧（不留底环），背景保持纯透明。
+
+        // 进度弧：从 12 点方向顺时针。剩余 0 时不画。
+        let p = g.progress();
+        if p > 0.001 {
+            let start = -FRAC_PI_2;
+            let sweep = TAU * p;
+            draw_ring(
+                canvas,
+                cx,
+                cy,
+                ro,
+                ri,
+                start,
+                start + sweep,
+                color.scale_alpha(alpha),
+            );
+            // 两个圆头（只在弧不是整圈时画，整圈画了会凸出两个小包）
+            if p < 0.995 && sweep > 0.02 {
+                let mid = (ro + ri) / 2.0;
+                let cap_r = ring_w / 2.0;
+                canvas.fill_circle(
+                    cx + start.cos() * mid,
+                    cy + start.sin() * mid,
+                    cap_r,
+                    &Paint::fill(color.scale_alpha(alpha)),
+                );
+                canvas.fill_circle(
+                    cx + (start + sweep).cos() * mid,
+                    cy + (start + sweep).sin() * mid,
+                    cap_r,
+                    &Paint::fill(color.scale_alpha(alpha)),
+                );
+            }
+        }
+    }
+
+    // —— 中间文字：取最外层那个**还没跑完**的组；全部跑完才退回最外层 ——
+    let outer = groups
+        .iter()
+        .find(|g| !g.finished)
+        .unwrap_or(&groups[0]);
+    let text = format_time(outer.display_seconds());
+    let mut font = (size * 0.25).max(6.0 * scale);
+
+    let ts = TextStyle::new(font);
+    let measured = canvas.measure_text(&text, &ts);
+    // 文字不能戳出内圈：超宽就等比缩字号。
+    let max_w = (text_r * 2.0 * 0.92).max(1.0);
+    if measured.w as f32 > max_w {
+        font *= max_w / measured.w as f32;
+    }
+    let ts = TextStyle::new(font);
+    let m = canvas.measure_text(&text, &ts);
+
+    let show_round = outer.repeat > 1 && font * 0.52 >= 6.0 * scale;
+    let main_cy = if show_round {
+        cy - font * 0.18
+    } else {
+        cy
+    };
+
+    draw_shadowed(
+        canvas,
+        &text,
+        Rect::new(0, (main_cy - m.h as f32 / 2.0) as i32, size as i32, m.h.max(1)),
+        &ts,
+        Color::rgba(255, 255, 255, 245),
+        scale,
+    );
+
+    if show_round {
+        // 轮次小字：1/4
+        let round_text = format!(
+            "{}/{}",
+            (outer.current_round + 1).min(outer.repeat),
+            outer.repeat
+        );
+        let ts2 = TextStyle::new(font * 0.52);
+        let m2 = canvas.measure_text(&round_text, &ts2);
+        draw_shadowed(
+            canvas,
+            &round_text,
+            Rect::new(
+                0,
+                (cy + font * 0.20) as i32,
+                size as i32,
+                m2.h.max(1),
+            ),
+            &ts2,
+            Color::rgba(255, 255, 255, 190),
+            scale,
+        );
+    }
+}
+
+/// 画一段圆环（annulus sector）。
+///
+/// 必须拼成**一条**闭合轮廓：外弧正向走一遍，再从外圈跳到内圈反向走回来。
+/// 若拆成两条轮廓，每条都会被隐式闭合（外弧两端连成一条弦），弧超过半圈时
+/// 这条弦会横穿中间的洞，看起来就是「起点和终点之间多了一条直线」。
+fn draw_ring(
+    canvas: &mut dyn Canvas,
+    cx: f32,
+    cy: f32,
+    ro: f32,
+    ri: f32,
+    a0: f32,
+    a1: f32,
+    color: Color,
+) {
+    let mut poly = arc_points(cx, cy, ro, a0, a1);
+    poly.extend(arc_points(cx, cy, ri, a1, a0));
+    canvas.fill_polygon(&[&poly], &Paint::fill(color));
+}
+
+fn arc_points(cx: f32, cy: f32, r: f32, a0: f32, a1: f32) -> Vec<(f32, f32)> {
+    // 按弧长取步长（约 2px 一段），保证小窗口也没明显折线感。
+    let steps = (((a1 - a0).abs() * r / 2.0).ceil() as usize).clamp(2, 720);
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = a0 + (a1 - a0) * t;
+        let (s, c) = a.sin_cos();
+        pts.push((cx + c * r, cy + s * r));
+    }
+    pts
+}
+
+/// 带柔和描边的文字：透明背景下白字直接叠在壁纸上容易糊，先画一圈半透明黑影。
+fn draw_shadowed(
+    canvas: &mut dyn Canvas,
+    text: &str,
+    rect: Rect,
+    ts: &TextStyle,
+    color: Color,
+    scale: f32,
+) {
+    let d = (scale * 1.2).max(1.0);
+    let shadow = Color::rgba(0, 0, 0, 110);
+    for (dx, dy) in [(d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)] {
+        canvas.draw_text(
+            text,
+            Rect::new(rect.x + dx as i32, rect.y + dy as i32, rect.w, rect.h),
+            shadow,
+            Align::Center,
+            ts,
+        );
+    }
+    canvas.draw_text(text, rect, color, Align::Center, ts);
+}
