@@ -13,6 +13,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tiny_skia::Pixmap;
 
@@ -29,9 +30,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, ULW_ALPHA, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    SetWindowPos, ShowWindow, UpdateLayeredWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, ULW_ALPHA,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 thread_local! {
@@ -41,6 +42,30 @@ thread_local! {
     static SURFACE: RefCell<Option<Surface>> = const { RefCell::new(None) };
     /// 当前窗口区域对应的物理尺寸；改尺寸后要重设，否则旧区域会裁掉新内容。
     static RGN_SIZE: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// 是否置顶（默认开启）。首次套样式时按它决定 Z 序，菜单切换时立即生效。
+static TOPMOST: AtomicBool = AtomicBool::new(true);
+
+/// 切换置顶：记录偏好并立刻作用到当前窗口（窗口尚未创建时只记偏好）。
+pub fn set_topmost(on: bool) {
+    TOPMOST.store(on, Ordering::Relaxed);
+    #[cfg(windows)]
+    unsafe {
+        let hwnd = main_hwnd();
+        if hwnd != 0 {
+            let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            let _ = SetWindowPos(
+                HWND(hwnd as *mut c_void),
+                Some(after),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
 }
 
 /// 一块可复用的 DIB section + 兼容 DC。
@@ -161,10 +186,15 @@ pub fn ensure_styled(hwnd: isize) {
             GWL_EXSTYLE,
             (ex | WS_EX_LAYERED.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize,
         );
-        // 置顶 + 不抢焦点
+        // 置顶按当前偏好（默认置顶）+ 不抢焦点
+        let after = if TOPMOST.load(Ordering::Relaxed) {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
         let _ = SetWindowPos(
             h,
-            Some(HWND_TOPMOST),
+            Some(after),
             0,
             0,
             0,
@@ -360,6 +390,22 @@ pub fn resize_logical(logical: f32) {
     }
     #[cfg(not(windows))]
     let _ = logical;
+}
+
+/// 空闲时裁剪工作集：把暂时不用的物理内存页还给系统（需要时再自动换入）。
+///
+/// 悬浮工具大部分时间处于空闲，裁剪后任务管理器里的内存会明显下降。
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn SetProcessWorkingSetSize(h: *mut c_void, min: usize, max: usize) -> i32;
+        }
+        // (usize::MAX, usize::MAX) 即 (-1, -1)：尽量清空工作集。
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
 }
 
 pub fn cursor_pos() -> (i32, i32) {

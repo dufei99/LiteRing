@@ -13,6 +13,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod draw;
+mod about;
 mod model;
 mod native_menu;
 mod present;
@@ -24,6 +25,7 @@ mod store;
 mod ticker;
 mod tray;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use windui::core::EventCtx;
@@ -72,6 +74,8 @@ pub(crate) fn apply_action(state: Signal<AppState>, ticker: Ticker, index: usize
 
 const MENU_SETTINGS: u32 = 900;
 const MENU_QUIT: u32 = 901;
+const MENU_TOPMOST: u32 = 902;
+const MENU_ABOUT: u32 = 903;
 
 /// 显示名：自定义组名优先，否则「组 N」。
 pub(crate) fn group_title(index: usize, g: &crate::model::Group) -> String {
@@ -151,6 +155,18 @@ pub(crate) fn menu_nodes(state: &AppState) -> Vec<native_menu::Node> {
         checked: false,
         enabled: true,
     });
+    nodes.push(Node::Cmd {
+        label: "置顶".into(),
+        id: MENU_TOPMOST,
+        checked: state.topmost,
+        enabled: true,
+    });
+    nodes.push(Node::Cmd {
+        label: "关于".into(),
+        id: MENU_ABOUT,
+        checked: false,
+        enabled: true,
+    });
     nodes.push(Node::Sep);
     nodes.push(Node::Cmd {
         label: "退出".into(),
@@ -165,6 +181,13 @@ pub(crate) fn menu_nodes(state: &AppState) -> Vec<native_menu::Node> {
 fn run_menu_id(ctx: &mut EventCtx, state: Signal<AppState>, ticker: Ticker, id: u32) {
     match id {
         MENU_SETTINGS => settings::open(ctx, state, ticker),
+        MENU_TOPMOST => {
+            let on = !state.with(|s| s.topmost);
+            state.update(|s| s.topmost = on);
+            present::set_topmost(on);
+            store::save_now(state);
+        }
+        MENU_ABOUT => about::open(ctx),
         MENU_QUIT => ctx.request_close(),
         _ => {
             let index = (id / 10) as usize - 1;
@@ -193,6 +216,9 @@ pub(crate) fn show_menu(ctx: &mut EventCtx, state: Signal<AppState>, ticker: Tic
 /// 托盘菜单里选了一项。托盘回调发生在 windui 的消息派发之外拿不到 `EventCtx`
 /// （开设置窗需要它），所以这里只记 id，由通道回调带着 ctx 执行。
 static PENDING_IDS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// 上一轮通道回调时是否有组在运行：用来检测「转入空闲」这个时刻。
+static WAS_RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn tray_pick(id: u32) {
     // 退出直接给主窗发 WM_CLOSE，不依赖通道回调里的 EventCtx。
@@ -235,7 +261,7 @@ fn main() {
 
     // 优先读上次保存的配置（组、尺寸、窗口位置），没有就用默认值。
     let saved = store::load();
-    let (init, init_size, init_pos) = match &saved {
+    let (mut init, init_size, init_pos) = match &saved {
         Some(s) => (
             AppState::from_configs(s.groups.clone(), s.size),
             s.size,
@@ -243,6 +269,11 @@ fn main() {
         ),
         None => (AppState::default(), 80.0, None),
     };
+    if let Some(s) = &saved {
+        init.topmost = s.topmost;
+    }
+    // 先记录置顶偏好：首个窗口套样式时按它决定 Z 序。
+    present::set_topmost(init.topmost);
     let state = signal(init);
     let ticker = Ticker::new();
 
@@ -306,7 +337,12 @@ fn main() {
         remind::tick(ctx, &snapshot);
         // 设置窗开着时把编辑中的值即时写回状态（每 300ms 一次）。
         settings::flush_live();
-        ticker_for_tick.set(state.with(|s| s.any_running()));
+        let running = state.with(|s| s.any_running());
+        ticker_for_tick.set(running);
+        // 从「有组在跑」转入「全部暂停/完成」时裁剪一次工作集，降低常驻内存。
+        if WAS_RUNNING.swap(running, Ordering::Relaxed) && !running {
+            present::trim_working_set();
+        }
         if let Some(size) = PENDING_RESIZE.lock().unwrap().take() {
             // 先同步状态里的尺寸（圆圈/文字按它绘制），再改窗口矩形。
             state.update(|s| s.window_size = size.clamp(40.0, 600.0));
@@ -328,6 +364,11 @@ fn main() {
         .widget(RingWidget::new(state, ticker));
 
     tray::install(state);
+    // 启动稳定后裁剪一次工作集：悬浮工具长期空闲，没必要常驻这些物理页。
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        present::trim_working_set();
+    });
     app.content(ui).run();
     tray::remove();
 }

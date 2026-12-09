@@ -1,9 +1,9 @@
 [package]
-name = "litreing"
-version = "0.1.0"
+name = "LiteRing"
+version = "1.2.0"
 edition = "2021"
 
-# 可执行文件名用产品名 LiteRing（包名保持小写，符合 crate 命名习惯）。
+# 可执行文件名用产品名 LiteRing。
 [[bin]]
 name = "LiteRing"
 path = "src/main.rs"
@@ -11,6 +11,8 @@ path = "src/main.rs"
 [dependencies]
 windui = { version = "0.39.1", default-features = false }
 tiny-skia = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

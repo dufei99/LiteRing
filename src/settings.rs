@@ -29,7 +29,6 @@ struct Slot {
     rest_color: Signal<Color>,
     enabled: Signal<bool>,
     visible: Signal<bool>,
-    title: Signal<String>,
     /// 组名（可编辑，空 = 显示「组 N」）。
     name: Signal<String>,
     /// 提示音下拉框的选中索引（0 = 静音）：工作结束 / 休息结束各一个。
@@ -42,6 +41,40 @@ struct Slot {
 /// 同时打开的设置窗个数（正常只有一个，计数保证鼠标一定还回去）。
 static OPEN_WINDOWS: AtomicUsize = AtomicUsize::new(0);
 
+/// 打开一个模态子窗（设置 / 关于）：期间让出鼠标，主窗置顶也不挡点击。
+pub(crate) fn modal_add() {
+    OPEN_WINDOWS.fetch_add(1, Ordering::Relaxed);
+    crate::present::set_input_enabled(false);
+}
+
+/// 关闭一个模态子窗；最后一个关掉时把鼠标还给主窗。
+pub(crate) fn modal_sub() {
+    if OPEN_WINDOWS.fetch_sub(1, Ordering::Relaxed) == 1 {
+        crate::present::set_input_enabled(true);
+        LIVE.with(|l| *l.borrow_mut() = None);
+    }
+}
+
+thread_local! {
+    /// 上次已试听/已知的音效索引（12 个槽位，工作/休息各一），避免实时通道重复播放。
+    static LAST_IDX: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 立即试听并把索引记进 LAST_IDX（`which`: 0=工作结束音，1=休息结束音）。
+fn audition(i: usize, which: usize, idx: usize) {
+    crate::sound::play(&sound_name(idx));
+    LAST_IDX.with(|l| {
+        let mut v = l.borrow_mut();
+        if let Some(e) = v.get_mut(i) {
+            if which == 0 {
+                e.0 = idx;
+            } else {
+                e.1 = idx;
+            }
+        }
+    });
+}
+
 /// 新增组的配色轮换表：(工作色, 休息色)。休息色统一用中性灰蓝，仍可逐组自定义。
 const PALETTE: [(u32, u32); 6] = [
     (0x4FC3F7, 0x5F6672),
@@ -51,11 +84,6 @@ const PALETTE: [(u32, u32); 6] = [
     (0xE57373, 0x5F6672),
     (0x4DD0E1, 0x5F6672),
 ];
-
-/// 卡片标题的状态图标：🟢 启用 / ⚪ 禁用。
-fn title_of(_index: usize, enabled: bool) -> String {
-    if enabled { "🟢".to_string() } else { "⚪".to_string() }
-}
 
 // 当前设置窗可选的系统音效（`%WINDIR%\Media\*.wav`，已排序）。
 // 下拉框的索引 0 表示静音，1..=n 对应这里的第 0..n-1 项。
@@ -91,7 +119,6 @@ thread_local! {
 
 // 上次看到的音效索引：用来在下拉切换时立刻试听（每张卡片一项）。
 thread_local! {
-    static LAST_IDX: std::cell::RefCell<Vec<(usize, usize)>> = std::cell::RefCell::new(Vec::new());
 }
 
 /// 设置窗里的改动即时生效：把槽位当前值**原地**写回状态（不排序、不重建组），
@@ -178,18 +205,16 @@ pub(crate) fn flush_live() {
 pub fn open(ctx: &mut EventCtx, state: Signal<AppState>, ticker: Ticker) {
     let (groups, size) = state.with(|s| (s.groups.clone(), s.window_size));
     // 设置期间让出鼠标：主窗置顶，大尺寸时会盖住居中的设置窗。
-    OPEN_WINDOWS.fetch_add(1, Ordering::Relaxed);
-    crate::present::set_input_enabled(false);
+    modal_add();
     // 位置按**屏幕**中心算（winui 的 centered 是相对主窗的，会跟着圆环跑）。
-    let (wx, wy) = crate::present::screen_center_pos(560, 640);
-    let req = Window::new("LiteRing 设置", 560, 640)
+    let (wx, wy) = crate::present::screen_center_pos(560, 680);
+    let req = Window::new("LiteRing 设置", 560, 680)
         .resizable(false)
         .position(wx, wy)
-        .on_close_request(|_ctx| {
-            if OPEN_WINDOWS.fetch_sub(1, Ordering::Relaxed) == 1 {
-                crate::present::set_input_enabled(true);
-                LIVE.with(|l| *l.borrow_mut() = None);
-            }
+        .on_close_request(move |_ctx| {
+            // 实时编辑已经写进状态，这里补一次落盘；尺寸拖过的也一并保存。
+            crate::store::save_now(state);
+            modal_sub();
             true
         })
         .content(move || build(groups, size, state, ticker));
@@ -266,7 +291,10 @@ fn apply(groups: Vec<Group>, size: f32, state: Signal<AppState>, ticker: Ticker)
             }
         })
         .collect();
-    state.set(AppState::from_groups(merged, size));
+    let mut next = AppState::from_groups(merged, size);
+    // 置顶偏好不属于设置窗内容，写回时保持原值。
+    next.topmost = state.with(|s| s.topmost);
+    state.set(next);
     ticker.set(state.with(|s| s.any_running()));
     crate::request_resize(size);
     crate::store::save_now(state);
@@ -283,7 +311,6 @@ fn sync(slots: &[Slot], groups: &[Group]) {
                 slot.work_color.set(g.work_color);
                 slot.rest_color.set(g.rest_color);
                 slot.enabled.set(g.enabled);
-                slot.title.set(title_of(i, g.enabled));
                 slot.name.set(g.name.clone());
                 slot.sound_work_idx.set(sound_index(&g.sound_work));
                 slot.sound_rest_idx.set(sound_index(&g.sound_rest));
@@ -306,7 +333,6 @@ fn build(groups: Vec<Group>, size: f32, state: Signal<AppState>, ticker: Ticker)
                 rest_color: signal(Color::hex(0x5F6672)),
                 enabled: signal(true),
                 visible: signal(false),
-                title: signal(String::new()),
                 name: signal(String::new()),
                 sound_work_idx: signal(0),
                 sound_rest_idx: signal(0),
@@ -384,7 +410,6 @@ fn build(groups: Vec<Group>, size: f32, state: Signal<AppState>, ticker: Ticker)
         .fill()
         .padding(16)
         .spacing(12)
-        .child(Element::label("LiteRing 设置").font_size(18.0))
         .child(
             Element::scroll()
                 .weight(1.0)
@@ -451,7 +476,6 @@ fn card(
             let enabled = st.with(|st| st.groups.get(index).map(|g| g.enabled));
             if let Some(enabled) = enabled {
                 all[index].enabled.set(enabled);
-                all[index].title.set(title_of(index, enabled));
             }
         }
     };
@@ -465,16 +489,15 @@ fn card(
             return;
         }
         let (cfgs, new_size) = collect(&start_slots, size_norm);
-        let want = cfgs
+        let already = cfgs
             .get(index)
             .map(|g| (g.work_seconds, g.rest_seconds, g.repeat));
         apply(cfgs, new_size, start_state, start_ticker.clone());
-        if let Some((w, r, rep)) = want {
+        if already.is_some() {
             start_state.update(|s| {
                 s.advance(Instant::now());
-                if let Some(g) = s.groups.iter_mut().find(|g| {
-                    g.enabled && g.work_seconds == w && g.rest_seconds == r && g.repeat == rep
-                }) {
+                // apply 不改组顺序，直接按下标取，避免两组配置相同时启错组。
+                if let Some(g) = s.groups.get_mut(index) {
                     // 已在运行的组不重复 start（否则等于重开一遍）。
                     if !g.running {
                         g.start();
@@ -492,13 +515,15 @@ fn card(
     let del_slots = slots.clone();
     let del_state = state;
     let del_ticker = ticker.clone();
-    let on_delete = move |_ctx: &mut EventCtx| {
+    let on_delete = move |ctx: &mut EventCtx| {
         let (mut cfgs, new_size) = collect(&del_slots, size_norm);
         if cfgs.len() <= 1 || index >= cfgs.len() {
             return;
         }
         cfgs.remove(index);
         apply(cfgs, new_size, del_state, del_ticker.clone());
+        // 组下标整体前移了，已打开的提醒窗必须关掉，否则会显示成别的组。
+        crate::remind::close_all(ctx);
         let groups = del_state.with(|s| s.groups.clone());
         sync(&del_slots, &groups);
     };
@@ -507,6 +532,9 @@ fn card(
     let sound_options: Vec<String> = std::iter::once("无（静音）".to_string())
         .chain(SOUNDS.with(|s| s.borrow().clone()))
         .collect();
+
+    // 启用 ↔ 禁用是同一位置切换显示；开始/暂停/停止各自独立可点。
+    let off = s.enabled.map(|v| !*v);
 
     Element::col()
         .width_match()
@@ -520,7 +548,6 @@ fn card(
                 .width_match()
                 .spacing(6)
                 .cross(Align::Center)
-                .child(Element::label_signal(s.title).font_size(13.0))
                 .child(
                     Element::text_input(s.name, format!("组 {}", index + 1))
                         .width(150)
@@ -543,8 +570,15 @@ fn card(
                         .on_click(action(crate::Act::Reset)),
                 )
                 .child(
-                    Element::icon_button("⛔")
-                        .tooltip("禁用 / 启用")
+                    Element::icon_button("🟢")
+                        .tooltip("点击禁用")
+                        .visible_signal(s.enabled)
+                        .on_click(action(crate::Act::ToggleEnabled)),
+                )
+                .child(
+                    Element::icon_button("⚪")
+                        .tooltip("点击启用")
+                        .visible_signal(off)
                         .on_click(action(crate::Act::ToggleEnabled)),
                 )
                 .child(
@@ -601,21 +635,54 @@ fn card(
         .child(
             Element::row()
                 .width_match()
-                .spacing(8)
+                .spacing(10)
                 .cross(Align::Center)
-                .child(
-                    Element::label("工作结束音")
-                        .fg_role(Role::TextMuted)
-                        .font_size(12.0),
-                )
-                .child(Element::dropdown(sound_options.clone(), s.sound_work_idx).width(196))
-                .child(
-                    Element::label("休息结束音")
-                        .fg_role(Role::TextMuted)
-                        .font_size(12.0),
-                )
-                .child(Element::dropdown(sound_options, s.sound_rest_idx).width(196)),
+                .child(sound_row("工作音", index, 0, s.sound_work_idx, &sound_options))
+                .child(sound_row("休息音", index, 1, s.sound_rest_idx, &sound_options)),
         )
+}
+
+/// 一行音效选择：◀ [下拉] ▶。两侧箭头点一下切上一个/下一个并立即试听。
+/// 箭头只用文字宽度的点击区，不占按钮那么大。
+fn sound_row(
+    label: &str,
+    index: usize,
+    which: usize,
+    idx: Signal<usize>,
+    options: &[String],
+) -> Element {
+    let n = options.len().max(1);
+    let step = |d: usize| {
+        let idx = idx;
+        move |_ctx: &mut EventCtx| {
+            let next = (idx.get() + d) % n;
+            idx.set(next);
+            audition(index, which, next);
+        }
+    };
+    let arrow = |text: &'static str, tip: &'static str, d: usize| {
+        Element::row()
+            .clickable()
+            .tooltip(tip)
+            .on_click(step(d))
+            .child(Element::label(text).font_size(13.0))
+    };
+    Element::row()
+        .spacing(2)
+        .cross(Align::Center)
+        .child(
+            Element::label(label)
+                .fg_role(Role::TextMuted)
+                .font_size(12.0)
+                .width(40),
+        )
+        .child(arrow("〈", "上一个（试听）", n - 1))
+        .child(
+            Element::dropdown(options.to_vec(), idx)
+                .width(160)
+                .max_width(160),
+        )
+        .child(arrow("〉", "下一个（试听）", 1))
 }
 
 fn field(label: &str, el: Element, width: i32) -> Element {

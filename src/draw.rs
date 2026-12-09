@@ -75,6 +75,31 @@ pub fn bands(logical: f32, size: f32, scale: f32, n: usize) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// 轮次小字相对主字的字号比例：只有秒时用小的，有分时放大一点。
+const ROUND_RATIO_SHORT: f32 = 0.52;
+const ROUND_RATIO_MIN: f32 = 0.8;
+
+/// 量出中心文字整块（主字 + 可选轮次小字）在基准字号下的宽高。
+/// 纵向范围与实际绘制位置一致：主字中心在 `cy - 0.18f`，轮次字顶在 `cy + 0.20f`。
+fn block_size(
+    canvas: &mut dyn Canvas,
+    main: &str,
+    round: Option<&str>,
+    base: f32,
+    ratio: f32,
+) -> (f32, f32) {
+    let m = canvas.measure_text(main, &TextStyle::new(base));
+    match round {
+        Some(r) => {
+            let m2 = canvas.measure_text(r, &TextStyle::new(base * ratio));
+            let top = -base * 0.18 - m.h as f32 / 2.0;
+            let bottom = base * 0.20 + m2.h as f32;
+            (m.w.max(m2.w) as f32, bottom - top)
+        }
+        None => (m.w as f32, m.h as f32),
+    }
+}
+
 fn paint_all(
     canvas: &mut dyn Canvas,
     groups: &[Group],
@@ -155,20 +180,52 @@ fn paint_all(
     let text = format_time(outer.display_seconds());
     // 文字用该组的工作色，和它对应的圆环一眼对上。
     let text_color = outer.work_color;
-    let mut font = (size * 0.25).max(6.0 * scale);
 
-    let ts = TextStyle::new(font);
-    let measured = canvas.measure_text(&text, &ts);
-    // 文字不能戳出内圈：超宽就等比缩字号。
-    let text_r = (logical * 0.19).max(6.0) * scale;
-    let max_w = (text_r * 2.0 * 0.92).max(1.0);
-    if measured.w as f32 > max_w {
-        font *= max_w / measured.w as f32;
-    }
+    // 文字撑满最内圈的空洞，但最小宽度是外圈半径（外圈直径的一半）。
+    //
+    // 字数少时视觉上偏小：只有秒（无冒号）允许在基准上放大到 1.6 倍；
+    // 有分时主字保持基准大小，只把轮次小字字号调大一点。
+    let has_min = text.contains(':');
+    let cap = if has_min { 1.0 } else { 1.6 };
+    let round_ratio = if has_min {
+        ROUND_RATIO_MIN
+    } else {
+        ROUND_RATIO_SHORT
+    };
+    let n = order.len().max(1) as f32;
+    let hole_r = (outer_r - n * ring_w - (n - 1.0) * gap).max(2.0);
+    let hole_d = hole_r * 2.0;
+    let target_w = (hole_d * 0.92).max(outer_r);
+    let limit_h = hole_d * 0.92;
+    let base = (size * 0.25).max(6.0 * scale);
+    let two_lines = outer.repeat > 1;
+    let round_text = format!(
+        "{}/{}",
+        (outer.current_round + 1).min(outer.repeat),
+        outer.repeat
+    );
+    let round_arg = if two_lines {
+        Some(round_text.as_str())
+    } else {
+        None
+    };
+    let (aw, ah) = block_size(canvas, &text, round_arg, base, round_ratio);
+    let (rw, rh) = block_size(canvas, "00:00", round_arg.map(|_| "0/0"), base, round_ratio);
+    let fit_actual = if aw > 0.0 && ah > 0.0 {
+        (target_w / aw).min(limit_h / ah)
+    } else {
+        1.0
+    };
+    let fit_ref = if rw > 0.0 && rh > 0.0 {
+        (target_w / rw).min(limit_h / rh)
+    } else {
+        1.0
+    };
+    let font = (base * fit_actual.min(fit_ref * cap)).max(6.0 * scale);
     let ts = TextStyle::new(font);
     let m = canvas.measure_text(&text, &ts);
 
-    let show_round = outer.repeat > 1 && font * 0.52 >= 6.0 * scale;
+    let show_round = two_lines && font * round_ratio >= 6.0 * scale;
     let main_cy = if show_round {
         cy - font * 0.18
     } else {
@@ -186,12 +243,7 @@ fn paint_all(
 
     if show_round {
         // 轮次小字：1/4
-        let round_text = format!(
-            "{}/{}",
-            (outer.current_round + 1).min(outer.repeat),
-            outer.repeat
-        );
-        let ts2 = TextStyle::new(font * 0.52);
+        let ts2 = TextStyle::new(font * round_ratio);
         let m2 = canvas.measure_text(&round_text, &ts2);
         draw_shadowed(
             canvas,

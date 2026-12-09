@@ -187,6 +187,8 @@ impl Group {
 pub struct AppState {
     pub groups: Vec<Group>,
     pub window_size: f32,
+    /// 是否置顶（默认开启，可在右键 / 托盘菜单里切换）。
+    pub topmost: bool,
     /// 上次推进时间的基准；暂停期间也照常前进，恢复时只看增量。
     pub last_tick: Instant,
 }
@@ -213,6 +215,7 @@ impl Default for AppState {
         Self {
             groups,
             window_size: 80.0,
+            topmost: true,
             last_tick: Instant::now(),
         }
     }
@@ -230,6 +233,7 @@ impl AppState {
         Self {
             groups,
             window_size: window_size.clamp(40.0, 600.0),
+            topmost: true,
             last_tick: Instant::now(),
         }
     }
@@ -239,6 +243,7 @@ impl AppState {
         Self {
             groups,
             window_size: window_size.clamp(40.0, 600.0),
+            topmost: true,
             last_tick: Instant::now(),
         }
     }

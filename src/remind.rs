@@ -63,13 +63,15 @@ pub fn open_rest(ctx: &mut EventCtx, index: usize, title: String) {
     ctx.open_window(req);
 }
 
-/// 每次推进时间后调用：刷新倒计时；该组已经不在休息阶段就关窗。
+/// 每次推进时间后调用：刷新倒计时；该组已不在休息、被禁用或关掉提醒就关窗。
 pub fn tick(ctx: &mut EventCtx, state: &AppState) {
     let mut close: Vec<usize> = Vec::new();
     OPEN.with(|m| {
         for (i, sig) in m.borrow().iter() {
             match state.groups.get(*i) {
-                Some(g) if g.phase == Phase::Rest && !g.finished => {
+                Some(g)
+                    if g.phase == Phase::Rest && !g.finished && g.enabled && g.remind =>
+                {
                     sig.set(format_time(g.remaining.max(0.0).ceil() as u64));
                 }
                 _ => close.push(*i),
@@ -80,6 +82,14 @@ pub fn tick(ctx: &mut EventCtx, state: &AppState) {
         OPEN.with(|m| {
             m.borrow_mut().remove(&i);
         });
+        ctx.close_window(key(i));
+    }
+}
+
+/// 关闭所有休息提醒窗：删除组会让下标整体前移，留着会显示成别的组。
+pub(crate) fn close_all(ctx: &mut EventCtx) {
+    let all: Vec<usize> = OPEN.with(|m| m.borrow_mut().drain().map(|(i, _)| i).collect());
+    for i in all {
         ctx.close_window(key(i));
     }
 }
