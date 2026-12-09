@@ -33,23 +33,21 @@ pub fn render(
         return pm;
     }
     {
+        let order = crate::model::ring_order(groups);
         let mut target = PixmapTarget { pixmap: &mut pm };
         let mut canvas = target.make_canvas(engine, 1.0);
-        paint_all(&mut *canvas, groups, logical, px as f32, scale);
+        paint_all(&mut *canvas, groups, &order, logical, px as f32, scale);
     }
     pm
 }
 
-fn paint_all(canvas: &mut dyn Canvas, groups: &[Group], logical: f32, size: f32, scale: f32) {
-    let cx = size / 2.0;
-    let cy = size / 2.0;
-
-    // —— 圆环布局 ——
-    // 默认 55px 窗口尺寸下：外圈半径约占 45%，环宽约 5.5%，环间距约 2.2%。
-    // 组数多到装不下时，环宽与间距一起等比压缩，保证所有圆都落在可用带内。
+/// 圆环带的几何：返回 (外半径, 环宽, 间距)。
+///
+/// 组数多到装不下时，环宽与间距一起等比压缩，保证所有圆都落在可用带内。
+fn geom(logical: f32, size: f32, scale: f32, n: usize) -> (f32, f32, f32) {
     let margin = size * 0.045;
     let outer_r = size / 2.0 - margin;
-    let n = groups.len() as f32;
+    let n = n.max(1) as f32;
     let mut ring_w = (size * 0.055).max(1.5);
     let mut gap = (size * 0.022).max(1.0);
     // 中间留给文字的最小半径
@@ -61,13 +59,49 @@ fn paint_all(canvas: &mut dyn Canvas, groups: &[Group], logical: f32, size: f32,
         ring_w *= k;
         gap *= k;
     }
+    (outer_r, ring_w, gap)
+}
 
-    for (i, g) in groups.iter().enumerate() {
-        let ro = outer_r - i as f32 * (ring_w + gap);
+/// 每一圈的半径带 `(内半径, 外半径)`，下标与 [`crate::model::ring_order`] 一致
+/// （第 0 个是最外圈）。悬停/点击命中用同一套几何，保证点哪圈就是哪圈。
+pub fn bands(logical: f32, size: f32, scale: f32, n: usize) -> Vec<(f32, f32)> {
+    let (outer_r, ring_w, gap) = geom(logical, size, scale, n);
+    (0..n)
+        .map(|i| {
+            let ro = outer_r - i as f32 * (ring_w + gap);
+            let ri = (ro - ring_w).max(1.0);
+            (ri, ro)
+        })
+        .collect()
+}
+
+fn paint_all(
+    canvas: &mut dyn Canvas,
+    groups: &[Group],
+    order: &[usize],
+    logical: f32,
+    size: f32,
+    scale: f32,
+) {
+    let cx = size / 2.0;
+    let cy = size / 2.0;
+    let (outer_r, ring_w, gap) = geom(logical, size, scale, order.len());
+
+    // 暂停/已完成的圈统一用浅灰，运行中才用阶段色。
+    let paused = Color::hex(0xB0B6BD);
+
+    for (k, &gi) in order.iter().enumerate() {
+        let g = &groups[gi];
+        let ro = outer_r - k as f32 * (ring_w + gap);
         let ri = (ro - ring_w).max(1.0);
-        let color = g.phase_color();
-        // 暂停时整圈淡一点，状态一眼可辨。
-        let alpha = if g.running { 1.0 } else { 0.55 };
+        // 运行中：工作色/休息色；暂停：浅灰；已完成：浅灰再淡一点。
+        let (color, alpha) = if g.running {
+            (g.phase_color(), 1.0)
+        } else if g.finished {
+            (paused, 0.45)
+        } else {
+            (paused, 1.0)
+        };
 
         // 只画进度弧（不留底环），背景保持纯透明。
 
@@ -106,17 +140,27 @@ fn paint_all(canvas: &mut dyn Canvas, groups: &[Group], logical: f32, size: f32,
         }
     }
 
-    // —— 中间文字：取最外层那个**还没跑完**的组；全部跑完才退回最外层 ——
-    let outer = groups
+    // —— 中间文字：由外向内找第一个**正在跑**的组；都在暂停/完成才回退到最外层未完成 ——
+    let outer = order
         .iter()
-        .find(|g| !g.finished)
-        .unwrap_or(&groups[0]);
+        .map(|&i| &groups[i])
+        .find(|g| g.running)
+        .or_else(|| {
+            order
+                .iter()
+                .map(|&i| &groups[i])
+                .find(|g| !g.finished)
+        })
+        .unwrap_or(&groups[order[0]]);
     let text = format_time(outer.display_seconds());
+    // 文字用该组的工作色，和它对应的圆环一眼对上。
+    let text_color = outer.work_color;
     let mut font = (size * 0.25).max(6.0 * scale);
 
     let ts = TextStyle::new(font);
     let measured = canvas.measure_text(&text, &ts);
     // 文字不能戳出内圈：超宽就等比缩字号。
+    let text_r = (logical * 0.19).max(6.0) * scale;
     let max_w = (text_r * 2.0 * 0.92).max(1.0);
     if measured.w as f32 > max_w {
         font *= max_w / measured.w as f32;
@@ -136,7 +180,7 @@ fn paint_all(canvas: &mut dyn Canvas, groups: &[Group], logical: f32, size: f32,
         &text,
         Rect::new(0, (main_cy - m.h as f32 / 2.0) as i32, size as i32, m.h.max(1)),
         &ts,
-        Color::rgba(255, 255, 255, 245),
+        text_color.scale_alpha(0.96),
         scale,
     );
 
@@ -159,7 +203,7 @@ fn paint_all(canvas: &mut dyn Canvas, groups: &[Group], logical: f32, size: f32,
                 m2.h.max(1),
             ),
             &ts2,
-            Color::rgba(255, 255, 255, 190),
+            text_color.scale_alpha(0.78),
             scale,
         );
     }

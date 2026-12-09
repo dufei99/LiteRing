@@ -43,11 +43,35 @@ impl RingWidget {
         }
     }
 
-    /// 单击：暂停 / 继续最外层那一组（工作时长最短、且未被禁用的组）。
-    fn toggle_outer(&self) {
+    /// 单击：暂停 / 继续**鼠标所在的那一圈**对应的组。
+    ///
+    /// 命中用与绘制完全相同的几何（[`draw::bands`]），并取距离最近的一圈，
+    /// 这样点在环之间的缝隙或中心也能落到最接近的组上。
+    fn toggle_at(&self, pos: windui::geometry::Point) {
+        let logical = self.state.with(|s| s.window_size);
+        let order = self.state.with(|s| crate::model::ring_order(&s.groups));
+        if order.is_empty() {
+            return;
+        }
+        // 控件坐标是**逻辑像素**（windui 的命中测试在同一空间），所以几何用 scale=1。
+        let bands = draw::bands(logical, logical, 1.0, order.len());
+        let c = logical / 2.0;
+        let dx = pos.x as f32 - c;
+        let dy = pos.y as f32 - c;
+        let dist = (dx * dx + dy * dy).sqrt();
+        let mut best = 0usize;
+        let mut best_d = f32::MAX;
+        for (k, (ri, ro)) in bands.iter().enumerate() {
+            let d = (dist - (ri + ro) / 2.0).abs();
+            if d < best_d {
+                best_d = d;
+                best = k;
+            }
+        }
+        let index = order[best];
         self.state.update(|s| {
             s.advance(Instant::now());
-            if let Some(g) = s.groups.iter_mut().find(|g| g.enabled) {
+            if let Some(g) = s.groups.get_mut(index) {
                 g.toggle();
             }
         });
@@ -165,7 +189,7 @@ impl Widget for RingWidget {
                 drop(d);
                 ctx.release_capture();
                 if !was_drag {
-                    self.toggle_outer();
+                    self.toggle_at(p.pos);
                 } else {
                     // 拖动结束后记住窗口位置。
                     crate::store::save_now(self.state);

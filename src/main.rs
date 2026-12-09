@@ -16,8 +16,10 @@ mod draw;
 mod model;
 mod native_menu;
 mod present;
+mod remind;
 mod ring;
 mod settings;
+mod sound;
 mod store;
 mod ticker;
 mod tray;
@@ -71,6 +73,15 @@ pub(crate) fn apply_action(state: Signal<AppState>, ticker: Ticker, index: usize
 const MENU_SETTINGS: u32 = 900;
 const MENU_QUIT: u32 = 901;
 
+/// 显示名：自定义组名优先，否则「组 N」。
+pub(crate) fn group_title(index: usize, g: &crate::model::Group) -> String {
+    if g.name.trim().is_empty() {
+        format!("组 {}", index + 1)
+    } else {
+        g.name.clone()
+    }
+}
+
 /// 每组占 10 个 id：10*(组号+1) + 1/2/3 = 开始/暂停/重置。
 fn group_id(index: usize, action: u32) -> u32 {
     (index as u32 + 1) * 10 + action
@@ -91,12 +102,12 @@ pub(crate) fn menu_nodes(state: &AppState) -> Vec<native_menu::Node> {
         );
         nodes.push(Node::Sub {
             label: format!(
-                "组 {} · {}s / {}s ×{}{}",
-                i + 1,
+                "{} {} · {}s / {}s ×{}",
+                if g.enabled { "🟢" } else { "⚪" },
+                group_title(i, g),
                 g.work_seconds,
                 g.rest_seconds,
-                g.repeat,
-                if g.enabled { "" } else { "（已禁用）" }
+                g.repeat
             ),
             children: vec![
                 Node::Cmd {
@@ -121,6 +132,12 @@ pub(crate) fn menu_nodes(state: &AppState) -> Vec<native_menu::Node> {
                 Node::Cmd {
                     label: "重置".into(),
                     id: group_id(i, 3),
+                    checked: false,
+                    enabled: true,
+                },
+                Node::Cmd {
+                    label: if g.enabled { "禁用" } else { "启用" }.into(),
+                    id: group_id(i, 4),
                     checked: false,
                     enabled: true,
                 },
@@ -155,6 +172,7 @@ fn run_menu_id(ctx: &mut EventCtx, state: Signal<AppState>, ticker: Ticker, id: 
                 1 => Act::Start,
                 2 => Act::Pause,
                 3 => Act::Reset,
+                4 => Act::ToggleEnabled,
                 _ => return,
             };
             apply_action(state, ticker, index, act);
@@ -196,6 +214,11 @@ static RESIZE_TX: std::sync::OnceLock<std::sync::Mutex<windui::prelude::Sender<(
 
 pub(crate) fn request_resize(size: f32) {
     *PENDING_RESIZE.lock().unwrap() = Some(size);
+    poke();
+}
+
+/// 空唤醒：让通道回调跑一轮（推进时间、刷新实时编辑、处理排队的菜单动作）。
+pub(crate) fn poke() {
     if let Some(tx) = RESIZE_TX.get() {
         let _ = tx.lock().unwrap().send(());
     }
@@ -242,8 +265,47 @@ fn main() {
     // 计时通道：后台 ticker 每秒发一次，UI 线程推进状态；Signal 写入自动触发重绘。
     // 托盘菜单的动作也走这条通道（那时手里没有 EventCtx）。
     let ticker_for_tick = ticker.clone();
+    // 每组上次看到的「阶段结束计数」：增加了说明刚刚跨过一个阶段，播一次提示音。
+    let mut last_work_ends: Vec<u32> = Vec::new();
+    let mut last_rest_ends: Vec<u32> = Vec::new();
     let tx = app.channel::<()>(move |ctx, ()| {
-        state.update(|s| s.advance(Instant::now()));
+        let mut plays: Vec<String> = Vec::new();
+        let mut reminds: Vec<usize> = Vec::new();
+        state.update(|s| {
+            s.advance(Instant::now());
+            for (i, g) in s.groups.iter().enumerate() {
+                let prev_w = last_work_ends.get(i).copied().unwrap_or(g.work_ends);
+                if g.work_ends > prev_w {
+                    plays.push(g.sound_work.clone());
+                    if g.remind {
+                        reminds.push(i);
+                    }
+                }
+                let prev_r = last_rest_ends.get(i).copied().unwrap_or(g.rest_ends);
+                if g.rest_ends > prev_r {
+                    plays.push(g.sound_rest.clone());
+                }
+            }
+            last_work_ends = s.groups.iter().map(|g| g.work_ends).collect();
+            last_rest_ends = s.groups.iter().map(|g| g.rest_ends).collect();
+        });
+        for name in plays {
+            sound::play(&name);
+        }
+        for i in reminds {
+            let title = state.with(|s| {
+                s.groups
+                    .get(i)
+                    .map(|g| group_title(i, g))
+                    .unwrap_or_else(|| format!("组 {}", i + 1))
+            });
+            remind::open_rest(ctx, i, format!("{title} 工作结束，休息一下"));
+        }
+        // 刷新已打开的提醒窗，休息结束就自动关掉。
+        let snapshot = state.with(|s| s.clone());
+        remind::tick(ctx, &snapshot);
+        // 设置窗开着时把编辑中的值即时写回状态（每 300ms 一次）。
+        settings::flush_live();
         ticker_for_tick.set(state.with(|s| s.any_running()));
         if let Some(size) = PENDING_RESIZE.lock().unwrap().take() {
             // 先同步状态里的尺寸（圆圈/文字按它绘制），再改窗口矩形。

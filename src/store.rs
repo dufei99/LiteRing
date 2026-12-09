@@ -84,6 +84,17 @@ pub fn load() -> Option<Saved> {
                     num(2, 1.0).round().max(1.0) as u32,
                 );
                 g.enabled = f.get(5).map(|s| *s != "0").unwrap_or(true);
+                if let Some(s) = f.get(6) {
+                    g.sound_work = s.to_string();
+                }
+                g.remind = f.get(7).map(|s| *s != "0").unwrap_or(false);
+                if let Some(s) = f.get(8) {
+                    g.sound_rest = s.to_string();
+                }
+                // 组名允许含逗号：取第 9 段之后全部拼回来。
+                if f.len() > 9 {
+                    g.name = f[9..].join(",");
+                }
                 groups.push(g);
             }
             _ => {}
@@ -119,13 +130,17 @@ fn write(groups: &[Group], size: f32, pos: Option<(i32, i32)>) {
     }
     for g in groups {
         out.push_str(&format!(
-            "group={},{},{},{:06X},{:06X},{}\n",
+            "group={},{},{},{:06X},{:06X},{},{},{},{},{}\n",
             g.work_seconds,
             g.rest_seconds,
             g.repeat,
             (g.work_color.r as u32) << 16 | (g.work_color.g as u32) << 8 | g.work_color.b as u32,
             (g.rest_color.r as u32) << 16 | (g.rest_color.g as u32) << 8 | g.rest_color.b as u32,
             if g.enabled { 1 } else { 0 },
+            g.sound_work,
+            if g.remind { 1 } else { 0 },
+            g.sound_rest,
+            g.name,
         ));
     }
     let path = cfg_path();

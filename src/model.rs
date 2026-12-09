@@ -42,6 +42,18 @@ pub struct Group {
     pub finished: bool,
     /// 禁用后不绘制、不计时，也不参与「最外层」判定。
     pub enabled: bool,
+    /// 工作结束提示音（文件名，空 = 静音）。
+    pub sound_work: String,
+    /// 休息结束提示音（文件名，空 = 静音）。
+    pub sound_rest: String,
+    /// 工作阶段结束计数：UI 侧据此弹休息提醒窗。
+    pub work_ends: u32,
+    /// 休息阶段结束计数：UI 侧据此播放「休息结束」提示音。
+    pub rest_ends: u32,
+    /// 工作结束时是否弹窗提醒。
+    pub remind: bool,
+    /// 自定义组名（空 = 显示「组 N」）。
+    pub name: String,
 }
 
 impl Group {
@@ -66,6 +78,12 @@ impl Group {
             running: false,
             finished: false,
             enabled: true,
+            sound_work: String::new(),
+            sound_rest: String::new(),
+            work_ends: 0,
+            rest_ends: 0,
+            remind: false,
+            name: String::new(),
         }
     }
 
@@ -141,12 +159,14 @@ impl Group {
             match self.phase {
                 Phase::Work => {
                     // 工作归零 → 进入休息，溢出时间从休息里扣。
+                    self.work_ends = self.work_ends.wrapping_add(1);
                     self.phase = Phase::Rest;
                     rem += self.rest_seconds as f64;
                 }
                 Phase::Rest => {
                     // 休息归零 → 轮次 +1；还有下一轮就回到工作，否则整组完成并停止。
                     self.current_round += 1;
+                    self.rest_ends = self.rest_ends.wrapping_add(1);
                     if self.current_round >= self.repeat {
                         self.remaining = 0.0;
                         self.finished = true;
@@ -173,20 +193,20 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
-        // 默认两组：工作时长更短的排前面，绘制在最外层。
+        // 默认两组：工作时长更短的画在最外层；休息色统一用中性灰蓝。
         let groups = vec![
             Group::new(
                 15 * 60,
                 3 * 60,
                 Color::hex(0x4FC3F7),
-                Color::hex(0x81C784),
+                Color::hex(0x5F6672),
                 4,
             ),
             Group::new(
                 25 * 60,
                 5 * 60,
                 Color::hex(0xFFB74D),
-                Color::hex(0x9575CD),
+                Color::hex(0x5F6672),
                 1,
             ),
         ];
@@ -199,12 +219,14 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// 用一组新配置重建状态（设置窗「确定」时调用）。运行时进度全部归零。
+    /// 用一组新配置重建状态（没有可继承的运行时进度时调用）。运行时进度全部归零。
+    ///
+    /// 注意：**不排序**。状态里保持配置（卡片）顺序，绘制时再按工作时长决定
+    /// 内外圈，这样设置窗里改时长不会让卡片跳来跳去。
     pub fn from_configs(mut groups: Vec<Group>, window_size: f32) -> Self {
         for g in &mut groups {
             g.reset();
         }
-        sort_groups(&mut groups);
         Self {
             groups,
             window_size: window_size.clamp(40.0, 600.0),
@@ -213,8 +235,7 @@ impl AppState {
     }
 
     /// 用已带进度的组重建状态（不做 reset）：设置窗改配置时保住其他组的运行状态。
-    pub fn from_groups(mut groups: Vec<Group>, window_size: f32) -> Self {
-        sort_groups(&mut groups);
+    pub fn from_groups(groups: Vec<Group>, window_size: f32) -> Self {
         Self {
             groups,
             window_size: window_size.clamp(40.0, 600.0),
@@ -222,7 +243,8 @@ impl AppState {
         }
     }
 
-    pub fn any_running(&self) -> bool {        self.groups.iter().any(|g| g.enabled && g.running)
+    pub fn any_running(&self) -> bool {
+        self.groups.iter().any(|g| g.enabled && g.running)
     }
 
     /// 把所有运行中的组推进到 `now`。
@@ -240,8 +262,16 @@ impl AppState {
     }
 }
 
-pub fn sort_groups(groups: &mut [Group]) {
-    groups.sort_by_key(|g| (g.work_seconds, g.rest_seconds));
+/// 绘制顺序：工作时长升序（最短的在最外圈），时长相同按休息时长。
+pub fn ring_order(groups: &[Group]) -> Vec<usize> {
+    let mut idx: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.enabled)
+        .map(|(i, _)| i)
+        .collect();
+    idx.sort_by_key(|&i| (groups[i].work_seconds, groups[i].rest_seconds));
+    idx
 }
 
 /// 中间文字格式：≥60 秒显示 mm:ss，否则只显示秒数。

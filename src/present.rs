@@ -280,6 +280,46 @@ pub fn toggle_visible() {
     }
 }
 
+/// 屏幕工作区（不含任务栏）中心摆放一个 `w×h` 逻辑尺寸窗口的左上角（物理像素）。
+pub fn screen_center_pos(w_logical: i32, h_logical: i32) -> (i32, i32) {
+    #[repr(C)]
+    struct RectI {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, ini: u32) -> i32;
+    }
+    const SPI_GETWORKAREA: u32 = 0x0030;
+    unsafe {
+        let mut r = RectI {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let ok = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut r as *mut RectI as *mut c_void,
+            0,
+        );
+        if ok != 0 && r.right > r.left && r.bottom > r.top {
+            let dpi = dpi_scale(main_hwnd()).max(1.0);
+            let pw = (w_logical as f32 * dpi).round() as i32;
+            let ph = (h_logical as f32 * dpi).round() as i32;
+            return (
+                r.left + ((r.right - r.left - pw) / 2),
+                r.top + ((r.bottom - r.top - ph) / 2),
+            );
+        }
+    }
+    (0, 0)
+}
+
 /// 关闭主窗（托盘「退出」用，绕开 windui 的事件上下文）。
 pub fn close_main_window() {
     #[cfg(windows)]
